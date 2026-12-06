@@ -9,10 +9,16 @@
 2. 从本轮第一条暂停指令发出的时刻 t0 开始计时（停顿上限覆盖整个轮次）。
 3. 仅采用“读取瞬间两个进程都处于停稳状态”时读到的任务号和已转帧数；
    任一读取瞬间进程在运行（例如超时后现场已被恢复），读数作废。
-4. 超时或进程退出即判失败，本轮报告作废（不展示任务号/帧数读数）。
-5. 无论成败，轮次结束时立即恢复“本轮暂停的、仍然存活的”进程；
-   原本就处于暂停的进程保持暂停。
-6. 超时不等待采集线程返回：deadline 一到立刻进入恢复流程，慢采集结果作废。
+4. 超时即失败：到达停顿上限立刻判失败并进入恢复流程，不等待仍在 sleep
+   的慢采集线程返回，迟到结果直接丢弃。
+5. 采集中任一路“轮次开始时在场的原进程”退出（原 PID 消失/僵尸，或 pid
+   文件被看护改写为同名替代进程的新 PID），立即判本轮失败、点名退出路并
+   撤下全部读数；轮次线程以 20ms 粒度轮询身份，绝不 join 慢采集线程。
+6. 退出即恢复：失败后立刻对“本轮亲手暂停且原 PID 未变、仍处于 stopped”
+   的存活进程发 SIGCONT，不等慢采集返回、不等看护重启；本轮前就暂停且仍
+   存活的进程保持暂停；退出路的替代进程是全新进程，照常转码，不发信号。
+7. 轮末恢复完成、轮次锁释放后即可发起新一轮；每轮采集结果只写入本轮私有
+   字典并带 round_id 代际标记，上一轮迟到线程的读数不可能进入新一轮。
 """
 from __future__ import annotations
 
@@ -109,6 +115,27 @@ def read_worker_state(name: str) -> Optional[dict[str, Any]]:
     return data
 
 
+def origin_exit_detail(name: str, origin_pid: Optional[int]) -> Optional[str]:
+    """判断“轮次开始时在场的原进程”是否已经退出。
+
+    以轮次预检时记录的原 PID 为身份基准，双重判定：
+    - 原 PID 在 /proc 中消失，或处于僵尸 Z（对取证等同退出）；
+    - pid 文件已被看护脚本改写为同名替代进程的新 PID（PID 变更即退出）。
+    两条任一成立即返回可读详情；原进程仍存活且 PID 一致时返回 None。
+    这样无论退出的是“本轮亲手暂停”还是“值班员预先暂停”的那一路，
+    也无论退出前其读数是否已经被采集线程取走，都能被同一处逻辑捕获。
+    """
+    pid_now = read_pid(name)
+    if origin_pid is None:
+        return f"{name} 轮次预检时就没有可用的原 PID"
+    if process_state(origin_pid) == "exited":
+        return f"原进程 pid={origin_pid} 已退出（/proc 中不存在或为僵尸）"
+    if pid_now != origin_pid:
+        return (f"pid 文件已由原 pid={origin_pid} 变更为当前 pid={pid_now}"
+                f"（看护已拉起同名替代进程）")
+    return None
+
+
 # --------------------------------------------------------------------------- #
 # 全局状态
 # --------------------------------------------------------------------------- #
@@ -127,6 +154,9 @@ class RoundRecord:
     # 本轮实际停顿时长（秒）：进程在本轮时间窗内处于 stopped 的时长
     pause_durations: dict[str, Optional[float]] = field(default_factory=dict)
     resumed: dict[str, bool] = field(default_factory=dict)
+    # 本轮退出的路径（轮次开始时在场的原进程身份失效）及人类可读详情
+    exited_workers: list[str] = field(default_factory=list)
+    exit_details: dict[str, str] = field(default_factory=dict)
     error: str = ""
 
 
@@ -166,8 +196,13 @@ def _event(rec: RoundRecord, t0: float, message: str) -> None:
     rec.events.append({"t": round(time.monotonic() - t0, 3), "message": message})
 
 
-def _collect_one(name: str, delay: float, out: dict[str, Any]) -> None:
-    """单路采集：先按配置延时，再读取现场并核对读取瞬间的进程状态。"""
+def _collect_one(name: str, delay: float, out: dict[str, Any],
+                 round_id: int) -> None:
+    """单路采集：先按配置延时，再读取现场并核对读取瞬间的进程状态。
+
+    结果写入本轮私有的 out 字典并盖上 round_id 代际戳；即使线程因慢延时
+    在轮次判失败/新一轮开始后才返回，也只能写回旧轮字典，无法触及新轮。
+    """
     try:
         if delay > 0:
             time.sleep(delay)
@@ -180,9 +215,11 @@ def _collect_one(name: str, delay: float, out: dict[str, Any]) -> None:
             "proc_state": pstate,
             "state": state,
             "read_at": time.monotonic(),
+            "round_id": round_id,
         }
     except Exception as exc:  # 采集本身异常不应击穿整个服务
-        out[name] = {"ok": False, "error": repr(exc), "read_at": time.monotonic()}
+        out[name] = {"ok": False, "error": repr(exc),
+                     "read_at": time.monotonic(), "round_id": round_id}
 
 
 def run_round(rec: RoundRecord, pause_limit: float,
@@ -191,6 +228,8 @@ def run_round(rec: RoundRecord, pause_limit: float,
     rec.started_at = time.time()
     # 本轮由我们亲手暂停的进程（恢复阶段只处理这些）
     paused_by_round: dict[str, int] = {}
+    # 预检时刻每一路“轮次开始时在场的原进程”的 PID，作为退出判定身份基准
+    origin_pids: dict[str, Optional[int]] = {}
     # 进程在本轮中处于 stopped 的时间区间 [(start_monotonic, end_monotonic|None)]
     stop_intervals: dict[str, list[list[Optional[float]]]] = {
         n: [] for n in WORKER_NAMES
@@ -210,9 +249,31 @@ def run_round(rec: RoundRecord, pause_limit: float,
                 return
 
     def fail(reason: str) -> None:
+        # 任何失败都撤下读数：成功赋值只可能发生在全部验收通过之后
         rec.status = "failed"
         rec.reason = reason
+        rec.readings = None
         _event(rec, t0, f"本轮失败：{reason}，报告作废")
+
+    def detect_exits() -> list[tuple[str, str]]:
+        """扫描全部路径的原进程身份；发现退出则记录到报告并封口停顿区间。
+
+        只在本轮线程内调用，因此 rec.events 的追加不需要额外加锁。
+        返回本轮新发现/已记录的全部退出路径 [(name, detail), ...]。
+        """
+        hits: list[tuple[str, str]] = []
+        for name in WORKER_NAMES:
+            detail = origin_exit_detail(name, origin_pids.get(name))
+            if detail is None:
+                continue
+            hits.append((name, detail))
+            if name not in rec.exited_workers:
+                rec.exited_workers.append(name)
+                rec.exit_details[name] = detail
+                # 原进程已死/被替代，不再处于 stopped，封口其停顿区间
+                mark_running(name)
+                _event(rec, t0, f"检测到 {name} 原进程退出：{detail}")
+        return hits
 
     try:
         # ---- 预检：轮次开始时两进程都必须存活 -----------------------------
@@ -221,7 +282,8 @@ def run_round(rec: RoundRecord, pause_limit: float,
             pstate = process_state(pid)
             pre_states[name] = pstate
             rec.preflight[name] = pstate
-            if pstate == "exited":
+            origin_pids[name] = pid
+            if pstate == "exited" or pid is None:
                 fail(f"进程 {name} 已退出（pid 文件缺失或进程不存在）")
                 return
         _event(rec, t0,
@@ -229,6 +291,11 @@ def run_round(rec: RoundRecord, pause_limit: float,
 
         # ---- 第一条暂停指令（t0 已在进入本函数前确定语义）------------------
         for name in WORKER_NAMES:
+            early_hits = detect_exits()
+            if early_hits:
+                names = "、".join(n for n, _ in early_hits)
+                fail(f"暂停阶段 {names} 原进程已退出，本轮判失败并撤下读数")
+                return
             if pre_states[name] == "stopped":
                 # 原本就暂停的进程：不重复发指令，但停顿计时从本轮 t0 起算
                 stop_intervals[name].append([t0, None])
@@ -245,15 +312,23 @@ def run_round(rec: RoundRecord, pause_limit: float,
             paused_by_round[name] = read_pid(name) or -1
             mark_stop(name)
             _event(rec, t0, f"向 {name}(pid={paused_by_round[name]}) 发送 SIGSTOP")
+            # 一条暂停指令发出后立刻复查：并发的 SIGKILL 不必等整个暂停序列
+            post_hits = detect_exits()
+            if post_hits:
+                names = "、".join(n for n, _ in post_hits)
+                fail(f"暂停阶段 {names} 原进程退出，本轮判失败并撤下读数")
+                return
 
         # ---- 确认两进程都已停稳（SIGSTOP 后内核置 T 态有极短窗口）---------
         settle_deadline = time.monotonic() + min(1.0, max(0.0, deadline_left()))
         for name in WORKER_NAMES:
             while True:
-                pid = read_pid(name)
-                if process_state(pid) == "exited":
-                    fail(f"停稳确认前 {name} 已退出（PID 缺失或进程不存在）")
+                hits = detect_exits()
+                if hits:
+                    hn = "、".join(n for n, _ in hits)
+                    fail(f"停稳确认前 {hn} 原进程已退出，本轮判失败并撤下读数")
                     return
+                pid = read_pid(name)
                 if name in paused_by_round and pid != paused_by_round[name]:
                     fail(f"停稳确认前 {name} PID 已变更（进程退出后被重新拉起）")
                     return
@@ -266,14 +341,14 @@ def run_round(rec: RoundRecord, pause_limit: float,
                 time.sleep(0.01)
         _event(rec, t0, "两个进程均已停稳")
 
-        # ---- 两路并发采集，各自带延时；超时不等待采集返回 ------------------
+        # ---- 两路并发采集，各自带延时；退出/超时立即中止，不等慢采集 --------
         collected: dict[str, Any] = {}
         threads = []
         for name in WORKER_NAMES:
             th = threading.Thread(
                 target=_collect_one,
-                args=(name, delays[name], collected),
-                name=f"collect-{name}",
+                args=(name, delays[name], collected, rec.id),
+                name=f"collect-{name}-r{rec.id}",
                 daemon=True,
             )
             threads.append(th)
@@ -283,30 +358,45 @@ def run_round(rec: RoundRecord, pause_limit: float,
                + "，".join(f"{n}={delays[n]}s" for n in WORKER_NAMES) + "）")
 
         wait_deadline = t0 + pause_limit
-        for th in threads:
-            remaining = wait_deadline - time.monotonic()
-            if remaining > 0:
-                th.join(remaining)
-        timed_out = time.monotonic() >= wait_deadline - 1e-9
-        if timed_out:
-            # 关键语义：不等仍在 sleep 的慢采集线程，直接失败并进入恢复
-            fail(f"停顿上限 {pause_limit}s 超时，未在时限内完成两路采集")
-            return
+        # 20ms 粒度的等待循环：任一原进程退出立刻跳出进入失败+恢复；
+        # 全部采集线程正常返回才进入验收；到停顿上限则超时失败。
+        # 注意：退出/超时分支都不 join 采集线程——慢线程是 daemon，
+        # 其迟到结果只写本轮私有 collected，随本轮作废，绝不影响新一轮。
+        while True:
+            hits = detect_exits()
+            if hits:
+                names = "、".join(n for n, _ in hits)
+                fail(f"采集中 {names} 原进程退出，本轮判失败并撤下读数；"
+                     f"立即恢复本轮暂停的存活进程，不等待慢采集或看护重启")
+                return
+            now = time.monotonic()
+            if now >= wait_deadline:
+                # 关键语义：不等仍在 sleep 的慢采集线程，直接失败并进入恢复
+                fail(f"停顿上限 {pause_limit}s 超时，未在时限内完成两路采集")
+                return
+            if all(not th.is_alive() for th in threads):
+                break
+            time.sleep(0.02)
 
         # ---- 验收采集结果 --------------------------------------------------
-        for name in WORKER_NAMES:
-            # 首要验收：进程退出（含被看护脚本重新拉起、PID 变更）直接判失败
-            pid_now = read_pid(name)
-            if process_state(pid_now) == "exited" or (
-                name in paused_by_round and pid_now != paused_by_round[name]
-            ):
-                fail(f"采集期间 {name} 已退出（PID 变更或进程不存在），报告作废")
-                return
+        # 首要验收（覆盖所有路径，含本轮前预暂停的一路）：轮次原进程身份
+        # 任一失效（退出或被看护以同名新 PID 替代）直接判失败、撤读数。
+        hits = detect_exits()
+        if hits:
+            names = "、".join(n for n, _ in hits)
+            fail(f"采集验收时发现 {names} 原进程已退出（PID 变更或进程不存在）")
+            return
         for name in WORKER_NAMES:
             item = collected.get(name)
             if item is None or not item.get("ok"):
                 fail(f"{name} 采集线程异常: "
                      f"{item.get('error') if item else '无返回'}")
+                return
+            if item.get("round_id") != rec.id:
+                # 代际防线：理论上 collected 为本轮私有字典，不会发生；
+                # 一旦发生说明有跨轮结果串入，一律不得采用。
+                fail(f"{name} 采集结果来自其他轮次（round_id="
+                     f"{item.get('round_id')}），读数作废")
                 return
             if item["proc_state"] != "stopped":
                 # 读取瞬间进程不在停稳状态 → 该读数不得采用
@@ -326,6 +416,12 @@ def run_round(rec: RoundRecord, pause_limit: float,
                 "updated_at": item["state"].get("updated_at"),
                 "read_elapsed": round(item["read_at"] - t0, 3),
             }
+        # 成功前最后一道身份复核：关闭“验收通过→置成功”之间的退出竞态窗口
+        final_hits = detect_exits()
+        if final_hits:
+            names = "、".join(n for n, _ in final_hits)
+            fail(f"置成功前发现 {names} 原进程退出，本轮判失败并撤下读数")
+            return
         rec.readings = readings
         rec.status = "success"
         rec.reason = "两路采集均在两进程同时停稳时完成"
@@ -335,6 +431,8 @@ def run_round(rec: RoundRecord, pause_limit: float,
         rec.status = "failed"
         rec.reason = f"服务内部异常: {exc!r}"
         rec.error = repr(exc)
+        rec.readings = None
+        _event(rec, t0, f"本轮失败：服务内部异常 {exc!r}，报告作废")
     finally:
         # ---- 无论成败：立即恢复本轮暂停的存活进程；原暂停进程保持暂停 ------
         for name in WORKER_NAMES:
@@ -348,20 +446,42 @@ def run_round(rec: RoundRecord, pause_limit: float,
                         mark_running(name)
                         rec.resumed[name] = True
                         _event(rec, t0,
-                               f"向 {name}(pid={pid_now}) 发送 SIGCONT，恢复运行")
+                               f"向 {name}(pid={pid_now}) 发送 SIGCONT，立即恢复运行")
                     except ProcessLookupError:
                         rec.resumed[name] = False
                         _event(rec, t0, f"{name} 恢复前已退出，跳过")
                 else:
                     rec.resumed[name] = False
-                    _event(rec, t0,
-                           f"{name} 已退出/PID 已变更"
-                           f"（期望 {expected_pid}，当前 {pid_now}），不再发信号")
+                    if pid_now == expected_pid:
+                        _event(rec, t0,
+                               f"{name} 原 pid={expected_pid} 已退出但 pid 文件尚未被"
+                               f"看护改写，跳过恢复（不对死进程发信号）")
+                    else:
+                        _event(rec, t0,
+                               f"{name} PID 已由本轮原 pid={expected_pid} 变更为"
+                               f"当前 pid={pid_now}（看护已拉起同名替代进程），"
+                               f"不对替代进程发信号")
             else:
-                # 本轮前就暂停的进程：保持暂停，但其 stopped 区间在本轮结束时封口
+                # 本轮前就暂停的进程：绝不发 SIGCONT。若原进程仍存活且停在
+                # T 态，保持暂停；若其原身份已失效，说明退出路正是本路，
+                # 看护拉起的替代进程是全新进程，本就照常转码。
                 mark_running(name)
                 rec.resumed[name] = False
-                _event(rec, t0, f"{name} 为本轮前已暂停进程，保持暂停")
+                origin_pid = origin_pids.get(name)
+                detail = origin_exit_detail(name, origin_pid)
+                if detail is None and process_state(pid_now) == "stopped":
+                    _event(rec, t0,
+                           f"{name} 为本轮前已暂停的存活进程，保持暂停，不发 SIGCONT")
+                elif pid_now is not None and pid_now != origin_pid:
+                    _event(rec, t0,
+                           f"{name} 本轮前已暂停但其原进程已退出（{detail}）；"
+                           f"看护已拉起同名替代进程 pid={pid_now} 照常转码，"
+                           f"不对其发信号")
+                else:
+                    _event(rec, t0,
+                           f"{name} 本轮前已暂停但其原进程已退出（{detail or '状态异常'}）；"
+                           f"pid 文件暂未更新，看护即将拉起同名替代进程，"
+                           f"不对原 pid={origin_pid} 发信号")
 
         # ---- 计算本轮实际停顿时长（本轮时间窗内 stopped 区间之和）----------
         end = time.monotonic()
@@ -541,6 +661,8 @@ def _round_to_dict(rec: RoundRecord) -> dict[str, Any]:
         "readings": rec.readings,
         "pause_durations": rec.pause_durations,
         "resumed": rec.resumed,
+        "exited_workers": rec.exited_workers,
+        "exit_details": rec.exit_details,
         "started_at": rec.started_at,
         "finished_at": rec.finished_at,
         "error": rec.error,

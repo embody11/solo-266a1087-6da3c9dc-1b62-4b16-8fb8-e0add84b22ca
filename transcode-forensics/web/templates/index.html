@@ -69,7 +69,9 @@
 <header>
   <h1>转码工作进程取证台</h1>
   <p>队列卡住时核对两个工作进程的现场。可预先暂停进程，设置停顿上限与两路采集延时后发起一轮采集；
-     仅采用两进程同时停稳时的读数，超时或进程退出则报告作废，轮末自动恢复本轮暂停的存活进程。</p>
+     仅采用两进程同时停稳时的读数。采集中任一路原进程退出（含值班员预暂停的一路）立即点名该路、
+     判失败并撤下读数，同时立刻恢复本轮暂停的存活进程（不等慢采集/看护重启）；轮末自动恢复本轮暂停的存活进程，
+     本轮前已暂停且存活的进程保持暂停。</p>
 </header>
 <main>
   <section class="grid2" id="workers"></section>
@@ -123,14 +125,22 @@ function badge(state) {
   return `<span class="badge b-${state}">${map[state] || state}</span>`;
 }
 
-function renderWorkers(workers) {
+function renderWorkers(workers, rec) {
   const el = document.getElementById("workers");
   el.innerHTML = workers.map(w => {
     const s = w.state || {};
-    return `<div class="panel">
-      <h2>${w.name} <span style="float:right">${badge(w.proc_state)}</span></h2>
+    const exitedInRound = rec && rec.exited_workers && rec.exited_workers.includes(w.name);
+    const exitDetail = exitedInRound && rec.exit_details ? (rec.exit_details[w.name] || "") : "";
+    const exitTag = exitedInRound
+      ? `<span class="badge b-exited" title="${(exitDetail || "").replace(/"/g, "&quot;")}">本轮退出</span>`
+      : "";
+    const exitLine = exitedInRound
+      ? `<div class="flash" style="color:var(--bad); margin-top:8px">✕ 上一轮 ${w.name} 原进程退出：${exitDetail || "PID 变更/进程不存在"}；本轮已判失败并撤下读数。</div>`
+      : "";
+    return `<div class="panel" ${exitedInRound ? 'style="border-color:rgba(239,95,107,.55)"' : ""}>
+      <h2>${w.name} <span style="float:right">${exitTag} ${badge(w.proc_state)}</span></h2>
       <div class="kv">
-        <span class="k">PID</span><span>${w.pid ?? "—"}</span>
+        <span class="k">PID</span><span>${w.pid ?? "—"}${exitedInRound ? ' <span class="muted">（当前为看护拉起的替代进程）</span>' : ""}</span>
         <span class="k">任务号</span><span>${s.task_id ?? "—"}</span>
         <span class="k">已转帧数</span><span>${s.frames_done ?? "—"}</span>
         <span class="k">现场更新时间</span>
@@ -138,6 +148,7 @@ function renderWorkers(workers) {
         <span class="k">页面预暂停</span>
         <span>${w.manual_paused ? '<span class="badge b-manual">预暂停中</span>' : "否"}</span>
       </div>
+      ${exitLine}
       <div class="row">
         <button onclick="pauseWorker('${w.name}')"
           ${w.round_active || w.proc_state === "exited" ? "disabled" : ""}>暂停</button>
@@ -189,20 +200,42 @@ function renderReport(rec) {
   let html = `<div class="verdict ${rec.status}">第 ${rec.id} 轮：${verdictMap[rec.status]}` +
              (rec.reason ? ` — ${rec.reason}` : "") + `</div>`;
 
-  html += `<table><thead><tr><th>进程</th><th>预检状态</th><th>任务号</th>
+  // 明确指出是哪一路退出：红色横幅逐路列出原 PID → 当前 PID 的身份变化
+  if (rec.exited_workers && rec.exited_workers.length) {
+    const items = rec.exited_workers.map(n =>
+      `<li><code>${n}</code>：${rec.exit_details && rec.exit_details[n]
+        ? rec.exit_details[n] : "原进程退出（PID 变更或进程不存在）"}</li>`).join("");
+    html += `<div class="verdict failed" role="alert">
+      <div>⚠ 退出路径：${rec.exited_workers.map(n => `<code>${n}</code>`).join("、")}</div>
+      <ul style="margin:6px 0 0 20px;padding:0">${items}</ul>
+      <div style="margin-top:8px;font-weight:500">本轮判失败并撤下全部读数；
+        已立即 SIGCONT 本轮暂停且仍存活的进程（不等慢采集返回/看护重启）；
+        本轮前预暂停且存活的进程保持暂停，退出路的同名替代进程照常转码。
+        恢复完成后即可发起新一轮，上一轮迟到读数不会带入新一轮。</div>
+    </div>`;
+  }
+
+  html += `<table><thead><tr><th>进程</th><th>预检状态</th><th>本轮退出</th><th>任务号</th>
            <th>已转帧数</th><th>读数时刻(s)</th><th>本轮实际停顿(s)</th>
            <th>轮末恢复</th></tr></thead><tbody>`;
   for (const n of WORKERS) {
     const rd = rec.readings ? rec.readings[n] : null;
-    html += `<tr>
+    const exited = rec.exited_workers && rec.exited_workers.includes(n);
+    const resumeCell = !(n in rec.resumed) ? "—"
+      : rec.resumed[n] ? "已 SIGCONT 恢复"
+      : exited ? "未发信号（原进程退出/替代进程运行）"
+      : "保持暂停（本轮前已预暂停）";
+    html += `<tr${exited ? ' style="background:rgba(239,95,107,.07)"' : ""}>
       <td>${n}</td>
       <td>${rec.preflight[n] || "—"}</td>
+      <td>${exited
+        ? `<span class="badge b-exited" title="${((rec.exit_details && rec.exit_details[n]) || "").replace(/"/g, "&quot;")}">退出/被替代</span>`
+        : '<span class="muted">否</span>'}</td>
       <td>${rd ? rd.task_id : "—"}</td>
       <td>${rd ? rd.frames_done : "—"}</td>
       <td>${rd ? rd.read_elapsed : "—"}</td>
       <td>${rec.pause_durations[n] ?? "—"}</td>
-      <td>${n in rec.resumed ? (rec.resumed[n] ? "已 SIGCONT 恢复"
-            : "未恢复（原暂停/已退出）") : "—"}</td></tr>`;
+      <td>${resumeCell}</td></tr>`;
   }
   html += `</tbody></table>`;
   html += `<p class="muted" style="margin:10px 0 6px">停顿上限 ${rec.pause_limit}s；
@@ -216,8 +249,8 @@ async function refresh() {
   const r = await api("/api/status");
   if (!r.ok) return;
   roundActive = r.data.round_active;
-  renderWorkers(r.data.workers);
   const rec = r.data.latest_round;
+  renderWorkers(r.data.workers, rec);
   if (rec && rec.id !== lastRoundId) lastRoundId = rec.id;
   renderReport(rec);
   document.getElementById("startBtn").disabled = roundActive;
